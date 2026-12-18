@@ -45,6 +45,8 @@ import { analyticsService } from "../credentials/analyticsService.js";
 import { getClientIp } from "./clientIp.js";
 // Issue #2300 — insurance marketplace HTTP surface
 import { handleInsuranceRequest } from "./insuranceRoutes.js";
+// Issue #2301 — loan forecast endpoints (previously defined but never dispatched)
+import { handleLoanForecastRequest, handleRecordForecastAccuracy } from "./forecastRoutes.js";
 
 export interface RouteContext {
   authSecret: string;
@@ -254,6 +256,19 @@ export function handleHttpRequest(
   // Search endpoints (Issue #1588)
   if (url.pathname.startsWith("/api/search") && ctx.searchService) {
     handleSearchRequest(req, res, { searchService: ctx.searchService });
+    return;
+  }
+
+  // Issue #2301: GET /loans/{id}/forecast and POST /loans/{id}/forecast/accuracy.
+  const forecastMatch = url.pathname.match(/^\/loans\/([^/]+)\/forecast$/);
+  if (forecastMatch) {
+    handleLoanForecastRequest(req, res, decodeURIComponent(forecastMatch[1] as string), url);
+    return;
+  }
+
+  const forecastAccuracyMatch = url.pathname.match(/^\/loans\/([^/]+)\/forecast\/accuracy$/);
+  if (forecastAccuracyMatch) {
+    handleRecordForecastAccuracy(req, res, decodeURIComponent(forecastAccuracyMatch[1] as string));
     return;
   }
 
