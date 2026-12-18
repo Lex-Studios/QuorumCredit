@@ -43,6 +43,8 @@ import { applyDeprecationHeaders, deprecationRegistry } from "./deprecation.js";
 import { tokenExpirationMonitor } from "../auth/tokenExpirationMonitor.js";
 import { analyticsService } from "../credentials/analyticsService.js";
 import { getClientIp } from "./clientIp.js";
+// Issue #2300 — insurance marketplace HTTP surface
+import { handleInsuranceRequest } from "./insuranceRoutes.js";
 
 export interface RouteContext {
   authSecret: string;
@@ -237,6 +239,15 @@ export function handleHttpRequest(
       },
       { credentials: credentialStore, events: ctx.eventStore }
     );
+    return;
+  }
+
+  // Insurance marketplace (Issue #2300): quotes and the claim lifecycle, all bearer-authenticated.
+  if (url.pathname.startsWith("/insurance/")) {
+    void handleInsuranceRequest(req, res, url, {
+      authSecret: ctx.authSecret,
+      revocationStore: ctx.revocationStore,
+    });
     return;
   }
 
@@ -840,7 +851,9 @@ export function handleHttpRequest(
         body.apiKey,
         ctx.tokenTtlSeconds,
         body.borrower,
-        keyStore.getTier(body.apiKey)
+        keyStore.getTier(body.apiKey),
+        // Issue #2300: carry the provisioned role so role-gated routes (claim decisions) can authorize it.
+        keyStore.getRole?.(body.apiKey)
       );
 
       // Issue #1593: Register token with expiration monitor
