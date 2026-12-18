@@ -43,14 +43,19 @@ import { applyDeprecationHeaders, deprecationRegistry } from "./deprecation.js";
 import { tokenExpirationMonitor } from "../auth/tokenExpirationMonitor.js";
 import { analyticsService } from "../credentials/analyticsService.js";
 import { getClientIp } from "./clientIp.js";
-// Issue #2300 — insurance marketplace HTTP surface
-import { handleInsuranceRequest } from "./insuranceRoutes.js";
-// Issue #2301 — loan forecast endpoints (previously defined but never dispatched)
-import { handleLoanForecastRequest, handleRecordForecastAccuracy } from "./forecastRoutes.js";
+// Verification path: fallback chain + cache + advisory fraud score (#2296).
+import { identityVerificationService } from "../credentials/identityVerificationService.js";
+import {
+  VerificationStatusService,
+  type VerificationStatusView,
+} from "../verification/verificationStatusService.js";
+import { VerificationUnavailableError } from "../verification/fallbackChain.js";
 
 export interface RouteContext {
   authSecret: string;
   tokenTtlSeconds: number;
+  /** Verification-status chain + cache (#2296). Defaults to the process-wide service. */
+  verificationStatusService?: VerificationStatusService;
   webhookSecret?: string; // Optional: secret for receiving webhooks
   /** Issue #1227 — undefined only in tests/callers that don't wire cost allocation. */
   costAllocator?: CostAllocator;
@@ -83,6 +88,17 @@ export interface RouteContext {
   /** Issue #2155 — Configured trusted proxy addresses for secure client IP extraction. */
   trustedProxies?: string[] | Set<string>;
 }
+
+/** Process-wide verification-status service (#2296). Route handlers use ctx.verificationStatusService when set. */
+export const defaultVerificationStatusService = new VerificationStatusService({
+  credentialStore,
+  hasValidDocument: (credentialId) => identityVerificationService.isDocumentValid(credentialId),
+  getFraudAssessment: (credentialId) => identityVerificationService.getFraudAssessment(credentialId),
+});
+// A credential status change alters what a cached verification result would say.
+credentialStore.onStatusChange((change: { credentialId: string }) => {
+  defaultVerificationStatusService.invalidate(change.credentialId);
+});
 
 /**
  * Gate for mutating endpoints (issue #1229): while `ctx.partitionGuard` reports this
@@ -154,6 +170,20 @@ interface CartRequestBody {
   borrower?: string;
   amount?: number;
   tenureSeconds?: number;
+}
+
+/** Response body for verification-status: the stored record plus the live decision and advisory fraud score. */
+function verificationStatusBody(view: VerificationStatusView, cached: boolean) {
+  return {
+    ...view.record,
+    credentialId: view.credentialId,
+    verified: view.verified,
+    attestorId: view.attestorId,
+    fallbackUsed: view.fallbackUsed,
+    fraudRisk: view.fraudRisk,
+    requiresReview: view.requiresReview,
+    cached,
+  };
 }
 
 /** Minimal router for the handful of REST endpoints this service exposes — not
@@ -323,8 +353,11 @@ export function handleHttpRequest(
     }
 
     if (req.method === "GET") {
+      // Issue #2291: reads are paged. Default 100 rows, at most 500 per page.
+      const limit = parseBoundedInt(url.searchParams.get("limit"), 1, 500, 100);
+      const offset = parseBoundedInt(url.searchParams.get("offset"), 0, Number.MAX_SAFE_INTEGER, 0);
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify(expenseStore.listExpenses(loanId)));
+      res.end(JSON.stringify(expenseStore.listExpenses(loanId, { limit, offset })));
       return;
     }
   }
@@ -1084,6 +1117,7 @@ export function handleHttpRequest(
           credential.expiresAt
         );
 
+        (ctx.verificationStatusService ?? defaultVerificationStatusService).invalidate(body.credentialId);
         metrics.incCounter("qc_identity_verifications_initiated_total");
         res.writeHead(201, { "content-type": "application/json" });
         res.end(
@@ -1108,17 +1142,31 @@ export function handleHttpRequest(
   );
   if (verificationStatusMatch && req.method === "GET") {
     const credentialId = decodeURIComponent(verificationStatusMatch[1] as string);
+    const statusService = ctx.verificationStatusService ?? defaultVerificationStatusService;
 
-    const verification = credentialStore.getVerification(credentialId);
-    if (!verification) {
-      res.writeHead(404, { "content-type": "application/json" });
-      res.end(JSON.stringify({ error: "verification not found" }));
-      return;
-    }
-
-    metrics.incCounter("qc_verification_status_checks_total");
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify(verification));
+    statusService
+      .getStatus(credentialId)
+      .then((result) => {
+        if (!result) {
+          res.writeHead(404, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "verification not found" }));
+          return;
+        }
+        metrics.incCounter("qc_verification_status_checks_total");
+        if (result.cached) metrics.incCounter("qc_verification_status_cache_hits_total");
+        if (result.view.fallbackUsed) metrics.incCounter("qc_verification_status_fallback_total");
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(verificationStatusBody(result.view, result.cached)));
+      })
+      .catch((error: unknown) => {
+        if (error instanceof VerificationUnavailableError) {
+          res.writeHead(503, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "verification temporarily unavailable" }));
+          return;
+        }
+        res.writeHead(500, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "verification failed" }));
+      });
     return;
   }
 
@@ -1202,6 +1250,7 @@ export function handleHttpRequest(
           collectCredentialSignals(credentialStore, credential)
         );
 
+        (ctx.verificationStatusService ?? defaultVerificationStatusService).invalidate(credentialId);
         metrics.incCounter("qc_documents_verified_total");
         res.writeHead(201, { "content-type": "application/json" });
         res.end(JSON.stringify(verification));
